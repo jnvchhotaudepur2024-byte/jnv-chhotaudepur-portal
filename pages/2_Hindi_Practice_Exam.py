@@ -1,10 +1,10 @@
-import streamlit as st
+import io
 from datetime import datetime, timedelta
+from PIL import Image, ImageChops
 import pytz
+import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 from streamlit_drawable_canvas import st_canvas
-from PIL import Image
-import io
 
 st.set_page_config(page_title="JNV Chhotaudepur - Hindi CBT", layout="wide")
 st_autorefresh(interval=1000, key="clock")
@@ -93,16 +93,27 @@ q_obj = QUESTIONS[st.session_state.current_idx]
 qid = q_obj["id"]
 st.session_state.visited.add(qid)
 
+
 def save_canvas_image(qid_val, canvas_result):
-    if canvas_result and canvas_result.image_data is not None:
-        img = Image.fromarray(canvas_result.image_data.astype("uint8"))
-        # Check ki kuch likha bhi gaya hai ya bilkul khaali hai
-        if img.getbbox() is not None:
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            st.session_state.handwriting_png[qid_val] = buf.getvalue()
-            return True
+    if canvas_result is None or canvas_result.image_data is None:
+        return False
+
+    strokes = []
+    if isinstance(canvas_result.json_data, dict):
+        strokes = canvas_result.json_data.get("objects", [])
+
+    img_rgba = Image.fromarray(canvas_result.image_data.astype("uint8"), mode="RGBA")
+    img_rgb = img_rgba.convert("RGB")
+    bg = Image.new("RGB", img_rgb.size, (255, 255, 255))
+    diff = ImageChops.difference(img_rgb, bg)
+
+    if len(strokes) > 0 or diff.getbbox() is not None:
+        buf = io.BytesIO()
+        img_rgba.save(buf, format="PNG")
+        st.session_state.handwriting_png[qid_val] = buf.getvalue()
+        return True
     return False
+
 
 with col_q:
     st.subheader(f"प्रश्न {qid} ({q_obj['type']})")
@@ -149,7 +160,8 @@ with col_q:
             if q_obj["type"] == "MCQ" and selected is not None:
                 st.session_state.answers[qid] = selected
             elif q_obj["type"] == "DESC":
-                if save_canvas_image(qid, canvas_res):
+                saved_ok = save_canvas_image(qid, canvas_res)
+                if saved_ok or qid in st.session_state.handwriting_png:
                     st.session_state.answers[qid] = "Handwritten PNG Saved"
             st.session_state.review.discard(qid)
             st.session_state.current_idx = (st.session_state.current_idx + 1) % len(QUESTIONS)
@@ -160,7 +172,8 @@ with col_q:
             if q_obj["type"] == "MCQ" and selected is not None:
                 st.session_state.answers[qid] = selected
             elif q_obj["type"] == "DESC":
-                if save_canvas_image(qid, canvas_res):
+                saved_ok = save_canvas_image(qid, canvas_res)
+                if saved_ok or qid in st.session_state.handwriting_png:
                     st.session_state.answers[qid] = "Handwritten PNG Saved"
             st.session_state.review.add(qid)
             st.session_state.current_idx = (st.session_state.current_idx + 1) % len(QUESTIONS)
@@ -175,7 +188,7 @@ with col_q:
 
 with col_p:
     st.markdown("### Question Palette")
-    st.caption("🟩 Answered | 🟪 Review | 🟥 Not Answered | ⬜ Not Visited")
+    st.caption("🟩 Done | 🟪 Review | 🟥 Left | ⬜ Unseen")
 
     grid_cols = st.columns(2)
     for i, item in enumerate(QUESTIONS):
