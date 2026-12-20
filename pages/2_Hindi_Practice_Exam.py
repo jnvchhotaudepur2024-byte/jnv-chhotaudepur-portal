@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
+import io
 import json
 from pathlib import Path
+import pandas as pd
 import pytz
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -8,7 +10,6 @@ from streamlit_autorefresh import st_autorefresh
 st.set_page_config(page_title="PM SHRI JNV Chhotaudepur - Hindi CBT", layout="wide")
 st_autorefresh(interval=1000, key="clock")
 
-# Tablet par pen/finger se likhte waqt scroll lock karne ke liye
 st.markdown(
     """
     <style>
@@ -106,24 +107,21 @@ def load_questions() -> list:
 schedule = load_schedule()
 
 # --- Session State ---
-if "student_name" not in st.session_state:
-    st.session_state.student_name = ""
-if "student_roll" not in st.session_state:
-    st.session_state.student_roll = ""
-if "submitted" not in st.session_state:
-    st.session_state.submitted = False
-if "current_idx" not in st.session_state:
-    st.session_state.current_idx = 0
-if "answers" not in st.session_state:
-    st.session_state.answers = {}
-if "desc_uploads" not in st.session_state:
-    st.session_state.desc_uploads = {}
-if "review" not in st.session_state:
-    st.session_state.review = set()
-if "visited" not in st.session_state:
-    st.session_state.visited = set()
+for key, val in {
+    "student_name": "",
+    "student_roll": "",
+    "submitted": False,
+    "auto_submitted": False,
+    "current_idx": 0,
+    "answers": {},
+    "desc_uploads": {},
+    "review": set(),
+    "visited": set(),
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = val
 
-# --- Sidebar: Student Info + Teacher/Admin Schedule + JSON Paper Loader ---
+# --- Sidebar ---
 with st.sidebar:
     st.markdown("### Student Details")
     st.session_state.student_name = st.text_input("Name", value=st.session_state.student_name)
@@ -147,6 +145,8 @@ with st.sidebar:
                         "reading_min": int(r_min),
                         "writing_min": int(w_min),
                     }
+                    st.session_state.submitted = False
+                    st.session_state.auto_submitted = False
                     st.success(save_schedule(new_cfg))
                     st.rerun()
             with c_s2:
@@ -157,6 +157,8 @@ with st.sidebar:
                         "reading_min": 1,
                         "writing_min": int(w_min),
                     }
+                    st.session_state.submitted = False
+                    st.session_state.auto_submitted = False
                     st.success(save_schedule(new_cfg))
                     st.rerun()
 
@@ -168,14 +170,14 @@ with st.sidebar:
                     if isinstance(parsed, dict) and isinstance(parsed.get("questions"), list) and parsed["questions"]:
                         st.session_state["custom_paper_questions"] = parsed["questions"]
                         if parsed.get("paper_title"):
-                            updated_cfg = {**schedule, "exam_title": parsed["paper_title"]}
-                            save_schedule(updated_cfg)
+                            save_schedule({**schedule, "exam_title": parsed["paper_title"]})
                         st.session_state.current_idx = 0
                         st.session_state.answers = {}
                         st.session_state.desc_uploads = {}
                         st.session_state.review = set()
                         st.session_state.visited = {parsed["questions"][0]["id"]}
                         st.session_state.submitted = False
+                        st.session_state.auto_submitted = False
                         st.success(f"Loaded {len(parsed['questions'])} questions.")
                         st.rerun()
                     else:
@@ -205,6 +207,10 @@ except Exception:
 reading_end = start_dt + timedelta(minutes=int(schedule["reading_min"]))
 exam_end = reading_end + timedelta(minutes=int(schedule["writing_min"]))
 
+if now >= exam_end and not st.session_state.submitted:
+    st.session_state.submitted = True
+    st.session_state.auto_submitted = True
+
 if st.session_state.submitted:
     stage, left, locked = "SUBMITTED", timedelta(0), True
 elif now < start_dt:
@@ -231,9 +237,10 @@ elif stage == "READING":
 elif stage == "WRITING":
     st.success("Writing Time chal raha hai: Objective aur Descriptive dono open hain.")
 elif stage == "SUBMITTED":
-    st.success("Aapka paper final submit ho chuka hai.")
-else:
-    st.error("Samay samapt — paper lock ho gaya hai.")
+    if st.session_state.auto_submitted:
+        st.warning("Samay samapt — paper Auto-Submit ho chuka hai.")
+    else:
+        st.success("Aapka paper final submit ho chuka hai.")
 
 # --- Question + Palette ---
 col_q, col_p = st.columns([3, 1])
@@ -364,17 +371,42 @@ with col_p:
         st.rerun()
 
     if st.session_state.submitted:
+        rows = [
+            {
+                "Question_ID": q["id"],
+                "Type": q["type"],
+                "Response": st.session_state.answers.get(q["id"], "Not Answered"),
+                "Review_Marked": q["id"] in st.session_state.review,
+                "Uploaded_Image": q["id"] in st.session_state.desc_uploads,
+            }
+            for q in QUESTIONS
+        ]
+        df_summary = pd.DataFrame(rows)
+        st.dataframe(df_summary, use_container_width=True, hide_index=True)
+
         payload = {
             "exam_title": schedule["exam_title"],
             "student_name": st.session_state.student_name,
             "roll_no": st.session_state.student_roll,
+            "auto_submitted": st.session_state.auto_submitted,
             "submitted_at_ist": now.strftime("%Y-%m-%d %H:%M:%S"),
             "answers": st.session_state.answers,
         }
+        roll_tag = st.session_state.student_roll or "student"
         st.download_button(
             label="Download Response JSON",
             data=json.dumps(payload, ensure_ascii=False, indent=2),
-            file_name=f"JNV_Hindi_{st.session_state.student_roll or 'student'}.json",
+            file_name=f"JNV_Hindi_{roll_tag}.json",
             mime="application/json",
+            use_container_width=True,
+        )
+
+        csv_buf = io.StringIO()
+        df_summary.to_csv(csv_buf, index=False)
+        st.download_button(
+            label="Download Summary CSV",
+            data=csv_buf.getvalue().encode("utf-8"),
+            file_name=f"JNV_Hindi_{roll_tag}_summary.csv",
+            mime="text/csv",
             use_container_width=True,
         )
