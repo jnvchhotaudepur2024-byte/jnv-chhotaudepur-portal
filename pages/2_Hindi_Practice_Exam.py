@@ -1,10 +1,10 @@
 import io
 from datetime import datetime, timedelta
 from PIL import Image, ImageChops
+import numpy as np
 import pytz
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
-from streamlit_drawable_canvas import st_canvas
 
 st.set_page_config(page_title="JNV Chhotaudepur - Hindi CBT", layout="wide")
 st_autorefresh(interval=1000, key="clock")
@@ -20,6 +20,12 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+try:
+    from streamlit_drawable_canvas import st_canvas
+    HAS_CANVAS = True
+except Exception:
+    HAS_CANVAS = False
 
 now = datetime.now(pytz.timezone("Asia/Kolkata"))
 
@@ -95,23 +101,35 @@ st.session_state.visited.add(qid)
 
 
 def save_canvas_image(qid_val, canvas_result):
-    if canvas_result is None or canvas_result.image_data is None:
+    if canvas_result is None:
+        return False
+    data = getattr(canvas_result, "image_data", None)
+    if data is None:
         return False
 
-    strokes = []
-    if isinstance(canvas_result.json_data, dict):
-        strokes = canvas_result.json_data.get("objects", [])
+    try:
+        arr = np.asarray(data)
+        if arr.ndim != 3 or arr.shape[2] not in (3, 4):
+            return False
+        arr = np.clip(arr, 0, 255).astype("uint8")
+        mode = "RGBA" if arr.shape[2] == 4 else "RGB"
+        img = Image.fromarray(arr, mode=mode)
+        img_rgb = img.convert("RGB")
+        bg = Image.new("RGB", img_rgb.size, (255, 255, 255))
+        diff = ImageChops.difference(img_rgb, bg)
 
-    img_rgba = Image.fromarray(canvas_result.image_data.astype("uint8"), mode="RGBA")
-    img_rgb = img_rgba.convert("RGB")
-    bg = Image.new("RGB", img_rgb.size, (255, 255, 255))
-    diff = ImageChops.difference(img_rgb, bg)
+        strokes = []
+        jdata = getattr(canvas_result, "json_data", None)
+        if isinstance(jdata, dict):
+            strokes = jdata.get("objects", [])
 
-    if len(strokes) > 0 or diff.getbbox() is not None:
-        buf = io.BytesIO()
-        img_rgba.save(buf, format="PNG")
-        st.session_state.handwriting_png[qid_val] = buf.getvalue()
-        return True
+        if len(strokes) > 0 or diff.getbbox() is not None:
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            st.session_state.handwriting_png[qid_val] = buf.getvalue()
+            return True
+    except Exception as e:
+        st.session_state[f"canvas_err_{qid_val}"] = str(e)
     return False
 
 
@@ -137,22 +155,29 @@ with col_q:
         pen_color = st.selectbox("Ink Color", ["#000080", "#000000", "#1b4332"], key=f"pen_{qid}")
         stroke_w = st.slider("Pen Thickness", 1, 6, 2, key=f"width_{qid}")
 
-        if not locked:
-            canvas_res = st_canvas(
-                fill_color="rgba(255, 255, 255, 0)",
-                stroke_width=stroke_w,
-                stroke_color=pen_color,
-                background_color="#ffffff",
-                height=340,
-                width=760,
-                drawing_mode="freedraw",
-                key=f"canvas_{qid}",
-            )
-        else:
+        if not locked and HAS_CANVAS:
+            try:
+                canvas_res = st_canvas(
+                    fill_color="rgba(255, 255, 255, 0)",
+                    stroke_width=stroke_w,
+                    stroke_color=pen_color,
+                    background_color="#ffffff",
+                    height=340,
+                    width=760,
+                    drawing_mode="freedraw",
+                    update_streamlit=True,
+                    key=f"canvas_{qid}",
+                )
+            except Exception as e:
+                st.error(f"Canvas load error: {e}")
+        elif locked:
             if qid in st.session_state.handwriting_png:
                 st.image(st.session_state.handwriting_png[qid], caption=f"Saved Answer Q{qid}")
             else:
                 st.write("*(Writing pad locked hai)*")
+
+        if f"canvas_err_{qid}" in st.session_state:
+            st.caption(f"Save note: {st.session_state[f'canvas_err_{qid}']}")
 
     b1, b2, b3 = st.columns(3)
     with b1:
@@ -183,6 +208,7 @@ with col_q:
         if st.button("Clear Response", disabled=locked, use_container_width=True):
             st.session_state.answers.pop(qid, None)
             st.session_state.handwriting_png.pop(qid, None)
+            st.session_state.pop(f"canvas_err_{qid}", None)
             st.session_state.review.discard(qid)
             st.rerun()
 
