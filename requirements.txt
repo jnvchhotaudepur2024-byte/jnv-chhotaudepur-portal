@@ -5,3 +5,5 @@ Pillow
 openpyxl
 plotly
 reportlab
+streamlit-autorefresh
+pytz
