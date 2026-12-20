@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta
+import json
+from pathlib import Path
 import pytz
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -6,7 +8,6 @@ from streamlit_autorefresh import st_autorefresh
 st.set_page_config(page_title="JNV Chhotaudepur - Hindi CBT", layout="wide")
 st_autorefresh(interval=1000, key="clock")
 
-# Tablet par pen/finger se likhte waqt scroll lock karne ke liye
 st.markdown(
     """
     <style>
@@ -24,7 +25,43 @@ try:
 except Exception:
     HAS_CANVAS = False
 
-now = datetime.now(pytz.timezone("Asia/Kolkata"))
+IST = pytz.timezone("Asia/Kolkata")
+now = datetime.now(IST)
+
+SCHEDULE_PATH = Path("data/exam_schedule.json")
+ADMIN_PIN = "1234"
+
+DEFAULT_SCHEDULE = {
+    "exam_title": "PM SHRI JNV Chhotaudepur — Hindi Practice Paper",
+    "start_iso": now.strftime("%Y-%m-%d %H:%M:%S"),
+    "reading_min": 15,
+    "writing_min": 60,
+}
+
+
+def load_schedule() -> dict:
+    if SCHEDULE_PATH.exists():
+        try:
+            data = json.loads(SCHEDULE_PATH.read_text(encoding="utf-8"))
+            return {**DEFAULT_SCHEDULE, **data}
+        except Exception:
+            pass
+    if "server_schedule" not in st.session_state:
+        st.session_state.server_schedule = dict(DEFAULT_SCHEDULE)
+    return st.session_state.server_schedule
+
+
+def save_schedule(cfg: dict) -> str:
+    st.session_state.server_schedule = dict(cfg)
+    try:
+        SCHEDULE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SCHEDULE_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        return "Saved to repo/disk (data/exam_schedule.json)"
+    except Exception:
+        return "Saved in active server memory (Streamlit Cloud disk is ephemeral)"
+
+
+schedule = load_schedule()
 
 QUESTIONS = [
     {
@@ -51,8 +88,13 @@ QUESTIONS = [
     },
 ]
 
-if "start_time" not in st.session_state:
-    st.session_state.start_time = now
+# --- Session State ---
+if "student_name" not in st.session_state:
+    st.session_state.student_name = ""
+if "student_roll" not in st.session_state:
+    st.session_state.student_roll = ""
+if "submitted" not in st.session_state:
+    st.session_state.submitted = False
 if "current_idx" not in st.session_state:
     st.session_state.current_idx = 0
 if "answers" not in st.session_state:
@@ -64,11 +106,60 @@ if "review" not in st.session_state:
 if "visited" not in st.session_state:
     st.session_state.visited = {1}
 
-start = st.session_state.start_time
-reading_end = start + timedelta(minutes=1)
-exam_end = reading_end + timedelta(minutes=15)
+# --- Sidebar: Student Info + Teacher/Admin Server Schedule ---
+with st.sidebar:
+    st.markdown("### Student Details")
+    st.session_state.student_name = st.text_input("Name", value=st.session_state.student_name)
+    st.session_state.student_roll = st.text_input("Roll / Adm No.", value=st.session_state.student_roll)
 
-if now < reading_end:
+    st.divider()
+    with st.expander("Teacher / Admin Schedule"):
+        pin = st.text_input("Admin PIN", type="password", key="admin_pin")
+        if pin == ADMIN_PIN:
+            title_in = st.text_input("Paper Title", value=schedule["exam_title"])
+            start_in = st.text_input("Start Time (YYYY-MM-DD HH:MM:SS IST)", value=schedule["start_iso"])
+            r_min = st.number_input("Reading Time (min)", min_value=0, max_value=30, value=int(schedule["reading_min"]))
+            w_min = st.number_input("Writing Time (min)", min_value=5, max_value=180, value=int(schedule["writing_min"]))
+
+            c_s1, c_s2 = st.columns(2)
+            with c_s1:
+                if st.button("Save Schedule", use_container_width=True):
+                    new_cfg = {
+                        "exam_title": title_in.strip() or DEFAULT_SCHEDULE["exam_title"],
+                        "start_iso": start_in.strip(),
+                        "reading_min": int(r_min),
+                        "writing_min": int(w_min),
+                    }
+                    msg = save_schedule(new_cfg)
+                    st.success(msg)
+                    st.rerun()
+            with c_s2:
+                if st.button("Start Now (+1m R)", use_container_width=True):
+                    new_cfg = {
+                        "exam_title": title_in.strip() or DEFAULT_SCHEDULE["exam_title"],
+                        "start_iso": now.strftime("%Y-%m-%d %H:%M:%S"),
+                        "reading_min": 1,
+                        "writing_min": int(w_min),
+                    }
+                    msg = save_schedule(new_cfg)
+                    st.success(msg)
+                    st.rerun()
+
+# --- Server Timer Calculation ---
+try:
+    naive_start = datetime.strptime(schedule["start_iso"], "%Y-%m-%d %H:%M:%S")
+    start_dt = IST.localize(naive_start)
+except Exception:
+    start_dt = now
+
+reading_end = start_dt + timedelta(minutes=int(schedule["reading_min"]))
+exam_end = reading_end + timedelta(minutes=int(schedule["writing_min"]))
+
+if st.session_state.submitted:
+    stage, left, locked = "SUBMITTED", timedelta(0), True
+elif now < start_dt:
+    stage, left, locked = "NOT_STARTED", start_dt - now, True
+elif now < reading_end:
     stage, left, locked = "READING", reading_end - now, True
 elif now < exam_end:
     stage, left, locked = "WRITING", exam_end - now, False
@@ -77,20 +168,24 @@ else:
 
 mm, ss = divmod(max(0, int(left.total_seconds())), 60)
 
-top_l, top_r = st.columns([3, 1])
-with top_l:
-    st.title("PM SHRI JNV Chhotaudepur — Hindi CBT (Step 3)")
-    st.caption(f"Stage: **{stage}** | Bacha samay: **{mm:02d}:{ss:02d}**")
-with top_r:
-    if st.button("New Test Timer", use_container_width=True):
-        st.session_state.start_time = now
-        st.rerun()
+st.title(schedule["exam_title"])
+st.caption(
+    f"IST Now: **{now.strftime('%H:%M:%S')}** | Start: **{start_dt.strftime('%H:%M:%S')}** | "
+    f"Stage: **{stage}** | Timer: **{mm:02d}:{ss:02d}**"
+)
 
-if locked and stage == "READING":
-    st.warning("Reading Time chal raha hai — abhi answers lock hain.")
-elif locked and stage == "ENDED":
-    st.error("Samay samapt — response lock ho gaya hai.")
+if stage == "NOT_STARTED":
+    st.info("Exam abhi shuru nahi hua hai. Server start time ka intezar karein.")
+elif stage == "READING":
+    st.warning("NTA Reading Time (15 min rule): Paper padhein, answers lock hain.")
+elif stage == "WRITING":
+    st.success("Writing Time chal raha hai: Objective aur Descriptive dono open hain.")
+elif stage == "SUBMITTED":
+    st.success("Aapka paper final submit ho chuka hai.")
+else:
+    st.error("Samay samapt — paper lock ho gaya hai.")
 
+# --- Question + Palette ---
 col_q, col_p = st.columns([3, 1])
 q_obj = QUESTIONS[st.session_state.current_idx]
 qid = q_obj["id"]
@@ -103,8 +198,7 @@ def has_canvas_strokes(canvas_result) -> bool:
     try:
         jdata = getattr(canvas_result, "json_data", None)
         if isinstance(jdata, dict):
-            objs = jdata.get("objects") or []
-            return len(objs) > 0
+            return len(jdata.get("objects") or []) > 0
     except Exception:
         return False
     return False
@@ -128,7 +222,7 @@ with col_q:
             key=f"radio_{qid}",
         )
     else:
-        st.info("Tablet ke stylus ya ungli se neeche white pad par likhein (ya photo/screenshot upload karein):")
+        st.info("Stylus/finger se canvas par likhein ya photo/screenshot upload karein:")
         pen_color = st.selectbox("Ink Color", ["#000080", "#000000", "#1b4332"], key=f"pen_{qid}")
         stroke_w = st.slider("Pen Thickness", 1, 6, 2, key=f"width_{qid}")
 
@@ -146,14 +240,11 @@ with col_q:
                 )
             except Exception as e:
                 st.warning(f"Canvas fallback active: {e}")
-        elif locked:
-            if qid in st.session_state.desc_uploads:
-                st.image(st.session_state.desc_uploads[qid], caption=f"Uploaded Answer Q{qid}")
-            else:
-                st.write("*(Writing pad locked hai)*")
+        elif qid in st.session_state.desc_uploads:
+            st.image(st.session_state.desc_uploads[qid], caption=f"Uploaded Q{qid}")
 
         uploaded = st.file_uploader(
-            f"Optional: Q{qid} ki photo / screenshot attach karein (PNG/JPG)",
+            f"Optional: Q{qid} photo/screenshot (PNG/JPG)",
             type=["png", "jpg", "jpeg"],
             disabled=locked,
             key=f"upload_{qid}",
@@ -180,14 +271,12 @@ with col_q:
             st.session_state.review.discard(qid)
             st.session_state.current_idx = (st.session_state.current_idx + 1) % len(QUESTIONS)
             st.rerun()
-
     with b2:
         if st.button("Mark for Review & Next", disabled=locked, use_container_width=True):
             save_current_answer()
             st.session_state.review.add(qid)
             st.session_state.current_idx = (st.session_state.current_idx + 1) % len(QUESTIONS)
             st.rerun()
-
     with b3:
         if st.button("Clear Response", disabled=locked, use_container_width=True):
             st.session_state.answers.pop(qid, None)
@@ -218,11 +307,23 @@ with col_p:
 
     st.divider()
     st.write(f"Answered: **{len(st.session_state.answers)} / {len(QUESTIONS)}**")
-    if qid in st.session_state.desc_uploads:
+
+    if st.button("Final Submit", disabled=st.session_state.submitted, use_container_width=True):
+        st.session_state.submitted = True
+        st.rerun()
+
+    if st.session_state.submitted:
+        payload = {
+            "exam_title": schedule["exam_title"],
+            "student_name": st.session_state.student_name,
+            "roll_no": st.session_state.student_roll,
+            "submitted_at_ist": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "answers": st.session_state.answers,
+        }
         st.download_button(
-            label=f"Download Q{qid} Upload",
-            data=st.session_state.desc_uploads[qid],
-            file_name=f"JNV_Hindi_Q{qid}.png",
-            mime="image/png",
+            label="Download Response JSON",
+            data=json.dumps(payload, ensure_ascii=False, indent=2),
+            file_name=f"JNV_Hindi_{st.session_state.student_roll or 'student'}.json",
+            mime="application/json",
             use_container_width=True,
         )
