@@ -5,9 +5,10 @@ import pytz
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="JNV Chhotaudepur - Hindi CBT", layout="wide")
+st.set_page_config(page_title="PM SHRI JNV Chhotaudepur - Hindi CBT", layout="wide")
 st_autorefresh(interval=1000, key="clock")
 
+# Tablet par pen/finger se likhte waqt scroll lock karne ke liye
 st.markdown(
     """
     <style>
@@ -29,6 +30,7 @@ IST = pytz.timezone("Asia/Kolkata")
 now = datetime.now(IST)
 
 SCHEDULE_PATH = Path("data/exam_schedule.json")
+PAPER_PATH = Path("data/hindi_paper_sample.json")
 ADMIN_PIN = "1234"
 
 DEFAULT_SCHEDULE = {
@@ -38,32 +40,7 @@ DEFAULT_SCHEDULE = {
     "writing_min": 60,
 }
 
-
-def load_schedule() -> dict:
-    if SCHEDULE_PATH.exists():
-        try:
-            data = json.loads(SCHEDULE_PATH.read_text(encoding="utf-8"))
-            return {**DEFAULT_SCHEDULE, **data}
-        except Exception:
-            pass
-    if "server_schedule" not in st.session_state:
-        st.session_state.server_schedule = dict(DEFAULT_SCHEDULE)
-    return st.session_state.server_schedule
-
-
-def save_schedule(cfg: dict) -> str:
-    st.session_state.server_schedule = dict(cfg)
-    try:
-        SCHEDULE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SCHEDULE_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        return "Saved to repo/disk (data/exam_schedule.json)"
-    except Exception:
-        return "Saved in active server memory (Streamlit Cloud disk is ephemeral)"
-
-
-schedule = load_schedule()
-
-QUESTIONS = [
+DEFAULT_QUESTIONS = [
     {
         "id": 1,
         "type": "MCQ",
@@ -88,6 +65,46 @@ QUESTIONS = [
     },
 ]
 
+
+def load_schedule() -> dict:
+    if SCHEDULE_PATH.exists():
+        try:
+            data = json.loads(SCHEDULE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {**DEFAULT_SCHEDULE, **data}
+        except Exception:
+            pass
+    if "server_schedule" not in st.session_state:
+        st.session_state.server_schedule = dict(DEFAULT_SCHEDULE)
+    return st.session_state.server_schedule
+
+
+def save_schedule(cfg: dict) -> str:
+    st.session_state.server_schedule = dict(cfg)
+    try:
+        SCHEDULE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SCHEDULE_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        return "Saved to data/exam_schedule.json"
+    except Exception:
+        return "Saved in active server memory"
+
+
+def load_questions() -> list:
+    uploaded_paper = st.session_state.get("custom_paper_questions")
+    if isinstance(uploaded_paper, list) and uploaded_paper:
+        return uploaded_paper
+    if PAPER_PATH.exists():
+        try:
+            data = json.loads(PAPER_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("questions"), list) and data["questions"]:
+                return data["questions"]
+        except Exception:
+            pass
+    return DEFAULT_QUESTIONS
+
+
+schedule = load_schedule()
+
 # --- Session State ---
 if "student_name" not in st.session_state:
     st.session_state.student_name = ""
@@ -104,9 +121,9 @@ if "desc_uploads" not in st.session_state:
 if "review" not in st.session_state:
     st.session_state.review = set()
 if "visited" not in st.session_state:
-    st.session_state.visited = {1}
+    st.session_state.visited = set()
 
-# --- Sidebar: Student Info + Teacher/Admin Server Schedule ---
+# --- Sidebar: Student Info + Teacher/Admin Schedule + JSON Paper Loader ---
 with st.sidebar:
     st.markdown("### Student Details")
     st.session_state.student_name = st.text_input("Name", value=st.session_state.student_name)
@@ -130,8 +147,7 @@ with st.sidebar:
                         "reading_min": int(r_min),
                         "writing_min": int(w_min),
                     }
-                    msg = save_schedule(new_cfg)
-                    st.success(msg)
+                    st.success(save_schedule(new_cfg))
                     st.rerun()
             with c_s2:
                 if st.button("Start Now (+1m R)", use_container_width=True):
@@ -141,9 +157,43 @@ with st.sidebar:
                         "reading_min": 1,
                         "writing_min": int(w_min),
                     }
-                    msg = save_schedule(new_cfg)
-                    st.success(msg)
+                    st.success(save_schedule(new_cfg))
                     st.rerun()
+
+            st.divider()
+            paper_file = st.file_uploader("Load Hindi Paper JSON", type=["json"], key="paper_json_uploader")
+            if paper_file is not None:
+                try:
+                    parsed = json.loads(paper_file.getvalue().decode("utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("questions"), list) and parsed["questions"]:
+                        st.session_state["custom_paper_questions"] = parsed["questions"]
+                        if parsed.get("paper_title"):
+                            updated_cfg = {**schedule, "exam_title": parsed["paper_title"]}
+                            save_schedule(updated_cfg)
+                        st.session_state.current_idx = 0
+                        st.session_state.answers = {}
+                        st.session_state.desc_uploads = {}
+                        st.session_state.review = set()
+                        st.session_state.visited = {parsed["questions"][0]["id"]}
+                        st.session_state.submitted = False
+                        st.success(f"Loaded {len(parsed['questions'])} questions.")
+                        st.rerun()
+                    else:
+                        st.error("JSON mein 'questions' list honi chahiye.")
+                except Exception as e:
+                    st.error(f"Invalid JSON: {e}")
+
+            if "custom_paper_questions" in st.session_state:
+                if st.button("Reset to Default Paper", use_container_width=True):
+                    st.session_state.pop("custom_paper_questions", None)
+                    st.session_state.current_idx = 0
+                    st.rerun()
+
+QUESTIONS = load_questions()
+if st.session_state.current_idx >= len(QUESTIONS):
+    st.session_state.current_idx = 0
+if not st.session_state.visited and QUESTIONS:
+    st.session_state.visited.add(QUESTIONS[0]["id"])
 
 # --- Server Timer Calculation ---
 try:
@@ -177,7 +227,7 @@ st.caption(
 if stage == "NOT_STARTED":
     st.info("Exam abhi shuru nahi hua hai. Server start time ka intezar karein.")
 elif stage == "READING":
-    st.warning("NTA Reading Time (15 min rule): Paper padhein, answers lock hain.")
+    st.warning("NTA Reading Time: Paper padhein, answers lock hain.")
 elif stage == "WRITING":
     st.success("Writing Time chal raha hai: Objective aur Descriptive dono open hain.")
 elif stage == "SUBMITTED":
@@ -212,11 +262,12 @@ with col_q:
     selected = None
 
     if q_obj["type"] == "MCQ":
+        options = q_obj.get("options", [])
         saved_ans = st.session_state.answers.get(qid)
-        default_idx = q_obj["options"].index(saved_ans) if saved_ans in q_obj["options"] else None
+        default_idx = options.index(saved_ans) if saved_ans in options else None
         selected = st.radio(
             "सही विकल्प चुनें:",
-            q_obj["options"],
+            options,
             index=default_idx,
             disabled=locked,
             key=f"radio_{qid}",
