@@ -1,7 +1,4 @@
-import io
 from datetime import datetime, timedelta
-from PIL import Image, ImageChops
-import numpy as np
 import pytz
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -60,8 +57,8 @@ if "current_idx" not in st.session_state:
     st.session_state.current_idx = 0
 if "answers" not in st.session_state:
     st.session_state.answers = {}
-if "handwriting_png" not in st.session_state:
-    st.session_state.handwriting_png = {}
+if "desc_uploads" not in st.session_state:
+    st.session_state.desc_uploads = {}
 if "review" not in st.session_state:
     st.session_state.review = set()
 if "visited" not in st.session_state:
@@ -100,36 +97,16 @@ qid = q_obj["id"]
 st.session_state.visited.add(qid)
 
 
-def save_canvas_image(qid_val, canvas_result):
+def has_canvas_strokes(canvas_result) -> bool:
     if canvas_result is None:
         return False
-    data = getattr(canvas_result, "image_data", None)
-    if data is None:
-        return False
-
     try:
-        arr = np.asarray(data)
-        if arr.ndim != 3 or arr.shape[2] not in (3, 4):
-            return False
-        arr = np.clip(arr, 0, 255).astype("uint8")
-        mode = "RGBA" if arr.shape[2] == 4 else "RGB"
-        img = Image.fromarray(arr, mode=mode)
-        img_rgb = img.convert("RGB")
-        bg = Image.new("RGB", img_rgb.size, (255, 255, 255))
-        diff = ImageChops.difference(img_rgb, bg)
-
-        strokes = []
         jdata = getattr(canvas_result, "json_data", None)
         if isinstance(jdata, dict):
-            strokes = jdata.get("objects", [])
-
-        if len(strokes) > 0 or diff.getbbox() is not None:
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            st.session_state.handwriting_png[qid_val] = buf.getvalue()
-            return True
-    except Exception as e:
-        st.session_state[f"canvas_err_{qid_val}"] = str(e)
+            objs = jdata.get("objects") or []
+            return len(objs) > 0
+    except Exception:
+        return False
     return False
 
 
@@ -151,7 +128,7 @@ with col_q:
             key=f"radio_{qid}",
         )
     else:
-        st.info("Tablet ke stylus ya ungli se neeche white pad par likhein:")
+        st.info("Tablet ke stylus ya ungli se neeche white pad par likhein (ya photo/screenshot upload karein):")
         pen_color = st.selectbox("Ink Color", ["#000080", "#000000", "#1b4332"], key=f"pen_{qid}")
         stroke_w = st.slider("Pen Thickness", 1, 6, 2, key=f"width_{qid}")
 
@@ -165,41 +142,48 @@ with col_q:
                     height=340,
                     width=760,
                     drawing_mode="freedraw",
-                    update_streamlit=True,
                     key=f"canvas_{qid}",
                 )
             except Exception as e:
-                st.error(f"Canvas load error: {e}")
+                st.warning(f"Canvas fallback active: {e}")
         elif locked:
-            if qid in st.session_state.handwriting_png:
-                st.image(st.session_state.handwriting_png[qid], caption=f"Saved Answer Q{qid}")
+            if qid in st.session_state.desc_uploads:
+                st.image(st.session_state.desc_uploads[qid], caption=f"Uploaded Answer Q{qid}")
             else:
                 st.write("*(Writing pad locked hai)*")
 
-        if f"canvas_err_{qid}" in st.session_state:
-            st.caption(f"Save note: {st.session_state[f'canvas_err_{qid}']}")
+        uploaded = st.file_uploader(
+            f"Optional: Q{qid} ki photo / screenshot attach karein (PNG/JPG)",
+            type=["png", "jpg", "jpeg"],
+            disabled=locked,
+            key=f"upload_{qid}",
+        )
+        if uploaded is not None:
+            st.session_state.desc_uploads[qid] = uploaded.getvalue()
+
+    def save_current_answer():
+        if q_obj["type"] == "MCQ":
+            if selected is not None:
+                st.session_state.answers[qid] = selected
+        else:
+            strokes_ok = has_canvas_strokes(canvas_res)
+            upload_ok = qid in st.session_state.desc_uploads
+            if strokes_ok or upload_ok or qid in st.session_state.answers:
+                st.session_state.answers[qid] = (
+                    "Uploaded Image + Canvas" if upload_ok else "Written on Canvas"
+                )
 
     b1, b2, b3 = st.columns(3)
     with b1:
         if st.button("Save & Next", disabled=locked, use_container_width=True):
-            if q_obj["type"] == "MCQ" and selected is not None:
-                st.session_state.answers[qid] = selected
-            elif q_obj["type"] == "DESC":
-                saved_ok = save_canvas_image(qid, canvas_res)
-                if saved_ok or qid in st.session_state.handwriting_png:
-                    st.session_state.answers[qid] = "Handwritten PNG Saved"
+            save_current_answer()
             st.session_state.review.discard(qid)
             st.session_state.current_idx = (st.session_state.current_idx + 1) % len(QUESTIONS)
             st.rerun()
 
     with b2:
         if st.button("Mark for Review & Next", disabled=locked, use_container_width=True):
-            if q_obj["type"] == "MCQ" and selected is not None:
-                st.session_state.answers[qid] = selected
-            elif q_obj["type"] == "DESC":
-                saved_ok = save_canvas_image(qid, canvas_res)
-                if saved_ok or qid in st.session_state.handwriting_png:
-                    st.session_state.answers[qid] = "Handwritten PNG Saved"
+            save_current_answer()
             st.session_state.review.add(qid)
             st.session_state.current_idx = (st.session_state.current_idx + 1) % len(QUESTIONS)
             st.rerun()
@@ -207,8 +191,7 @@ with col_q:
     with b3:
         if st.button("Clear Response", disabled=locked, use_container_width=True):
             st.session_state.answers.pop(qid, None)
-            st.session_state.handwriting_png.pop(qid, None)
-            st.session_state.pop(f"canvas_err_{qid}", None)
+            st.session_state.desc_uploads.pop(qid, None)
             st.session_state.review.discard(qid)
             st.rerun()
 
@@ -235,10 +218,10 @@ with col_p:
 
     st.divider()
     st.write(f"Answered: **{len(st.session_state.answers)} / {len(QUESTIONS)}**")
-    if qid in st.session_state.handwriting_png:
+    if qid in st.session_state.desc_uploads:
         st.download_button(
-            label=f"Download Q{qid} PNG",
-            data=st.session_state.handwriting_png[qid],
+            label=f"Download Q{qid} Upload",
+            data=st.session_state.desc_uploads[qid],
             file_name=f"JNV_Hindi_Q{qid}.png",
             mime="image/png",
             use_container_width=True,
