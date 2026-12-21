@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -113,13 +114,14 @@ def load_questions() -> list:
     return DEFAULT_QUESTIONS
 
 
+@st.cache_data(show_spinner=False)
 def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
     if not HAS_PYPDF:
         return [], "requirements.txt mein 'pypdf' add karke app reboot karein."
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
         pages_text = []
-        for p in reader.pages:
+        for p in reader.pages[:25]:
             txt = p.extract_text() or ""
             if txt.strip():
                 pages_text.append(txt)
@@ -135,7 +137,7 @@ def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
         current_q = None
         qid_counter = 1
 
-        for ln in lines:
+        for ln in lines[:600]:
             qm = q_pattern.match(ln)
             om = opt_pattern.match(ln)
             if qm and not om:
@@ -145,22 +147,23 @@ def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
                 current_q = {
                     "id": qid_counter,
                     "type": "DESC",
-                    "q": qm.group(2).strip(),
+                    "q": qm.group(2).strip()[:500],
                     "options": [],
                 }
                 qid_counter += 1
             elif om and current_q is not None:
-                current_q["options"].append(om.group(2).strip())
+                if len(current_q["options"]) < 6:
+                    current_q["options"].append(om.group(2).strip()[:200])
             else:
                 if current_q is None:
                     current_q = {
                         "id": qid_counter,
                         "type": "DESC",
-                        "q": ln,
+                        "q": ln[:500],
                         "options": [],
                     }
                     qid_counter += 1
-                elif not current_q["options"]:
+                elif not current_q["options"] and len(current_q["q"]) < 500:
                     current_q["q"] += " " + ln
 
         if current_q:
@@ -168,7 +171,7 @@ def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
             questions.append(current_q)
 
         cleaned = []
-        for q in questions:
+        for q in questions[:120]:
             item = {"id": q["id"], "type": q["type"], "q": q["q"]}
             if q["type"] == "MCQ":
                 item["options"] = q["options"]
@@ -179,6 +182,43 @@ def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
         return cleaned, f"{len(reader.pages)} pages se {len(cleaned)} questions extract hue."
     except Exception as e:
         return [], f"PDF read error: {e}"
+
+
+def apply_question_set(qs: list, new_title: str | None = None, sig: str = ""):
+    normalized = []
+    for idx, item in enumerate(qs, start=1):
+        if not isinstance(item, dict) or not item.get("q"):
+            continue
+        qtype = "MCQ" if item.get("type") == "MCQ" and isinstance(item.get("options"), list) and len(item["options"]) >= 2 else "DESC"
+        entry = {
+            "id": int(item.get("id", idx)),
+            "type": qtype,
+            "q": str(item["q"]).strip(),
+        }
+        if qtype == "MCQ":
+            entry["options"] = [str(o).strip() for o in item["options"]]
+        normalized.append(entry)
+
+    if not normalized:
+        return False
+
+    st.session_state["custom_paper_questions"] = normalized
+    st.session_state["paper_revision"] = st.session_state.get("paper_revision", 0) + 1
+    st.session_state["applied_paper_sig"] = sig
+    st.session_state.current_idx = 0
+    st.session_state.answers = {}
+    st.session_state.desc_uploads = {}
+    st.session_state.review = set()
+    st.session_state.visited = {normalized[0]["id"]}
+    st.session_state.submitted = False
+    st.session_state.auto_submitted = False
+    st.session_state.sheet_synced = False
+    st.session_state.sheet_status = ""
+
+    if new_title:
+        cfg = load_schedule()
+        save_schedule({**cfg, "exam_title": new_title.strip()})
+    return True
 
 
 def sync_to_google_sheets(payload: dict) -> tuple[bool, str]:
@@ -209,7 +249,10 @@ for key, val in {
     "review": set(),
     "visited": set(),
     "pdf_draft_questions": None,
+    "pdf_draft_sig": "",
     "pdf_draft_note": "",
+    "paper_revision": 0,
+    "applied_paper_sig": "",
 }.items():
     if key not in st.session_state:
         st.session_state[key] = val
@@ -262,70 +305,70 @@ with st.sidebar:
             st.divider()
             pdf_file = st.file_uploader("Upload Question Paper PDF", type=["pdf"], key="paper_pdf_uploader")
             if pdf_file is not None:
-                extracted, note = extract_questions_from_pdf(pdf_file.getvalue())
-                st.session_state.pdf_draft_note = note
-                if extracted:
-                    st.session_state.pdf_draft_questions = extracted
-                    st.info(note)
-                else:
-                    st.session_state.pdf_draft_questions = None
-                    st.warning(note)
+                pdf_bytes = pdf_file.getvalue()
+                pdf_sig = hashlib.md5(pdf_bytes).hexdigest()
+                if st.session_state.pdf_draft_sig != pdf_sig:
+                    extracted, note = extract_questions_from_pdf(pdf_bytes)
+                    st.session_state.pdf_draft_sig = pdf_sig
+                    st.session_state.pdf_draft_note = note
+                    st.session_state.pdf_draft_questions = extracted if extracted else None
+                if st.session_state.pdf_draft_note:
+                    if st.session_state.pdf_draft_questions:
+                        st.info(st.session_state.pdf_draft_note)
+                    else:
+                        st.warning(st.session_state.pdf_draft_note)
 
             if st.session_state.pdf_draft_questions:
-                draft_json = json.dumps(
-                    {"paper_title": title_in, "questions": st.session_state.pdf_draft_questions},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                st.text_area("Extracted Preview (Edit if needed)", value=draft_json, height=180, key="pdf_preview_area")
-                if st.button("Apply PDF Questions to Test", use_container_width=True):
-                    try:
-                        parsed_draft = json.loads(st.session_state["pdf_preview_area"])
-                        qs = parsed_draft.get("questions", [])
-                        if isinstance(qs, list) and qs:
-                            st.session_state["custom_paper_questions"] = qs
-                            st.session_state.current_idx = 0
-                            st.session_state.answers = {}
-                            st.session_state.desc_uploads = {}
-                            st.session_state.review = set()
-                            st.session_state.visited = {qs[0]["id"]}
-                            st.session_state.submitted = False
-                            st.session_state.auto_submitted = False
-                            st.session_state.sheet_synced = False
-                            st.session_state.sheet_status = ""
-                            st.success(f"{len(qs)} PDF questions test mein load ho gaye.")
-                            st.rerun()
-                    except Exception as e:
-                        st.error(f"Preview JSON error: {e}")
+                draft_qs = st.session_state.pdf_draft_questions
+                st.caption(f"Ready: {len(draft_qs)} questions")
+                if st.button("Apply PDF Questions to Test", key="apply_pdf_btn", use_container_width=True):
+                    if apply_question_set(draft_qs, new_title=title_in, sig=f"pdf:{st.session_state.pdf_draft_sig}"):
+                        st.success(f"{len(draft_qs)} PDF questions load ho gaye.")
+                        st.rerun()
+                    else:
+                        st.error("Questions apply nahi ho sake.")
+
+                edit_json = st.checkbox("Edit Extracted JSON (optional)", key="edit_pdf_json_chk")
+                if edit_json:
+                    draft_json = json.dumps({"questions": draft_qs}, ensure_ascii=False, indent=2)
+                    edited_text = st.text_area("JSON", value=draft_json, height=180, key="pdf_preview_area")
+                    if st.button("Apply Edited JSON", key="apply_edited_pdf_btn", use_container_width=True):
+                        try:
+                            parsed_draft = json.loads(edited_text)
+                            qs = parsed_draft.get("questions", []) if isinstance(parsed_draft, dict) else []
+                            if apply_question_set(qs, new_title=title_in, sig=f"pdf_edit:{hashlib.md5(edited_text.encode()).hexdigest()}"):
+                                st.session_state.pdf_draft_questions = qs
+                                st.success("Edited questions load ho gaye.")
+                                st.rerun()
+                            else:
+                                st.error("Valid questions list nahi mili.")
+                        except Exception as e:
+                            st.error(f"JSON error: {e}")
 
             st.divider()
             paper_file = st.file_uploader("Or Load Hindi Paper JSON", type=["json"], key="paper_json_uploader")
             if paper_file is not None:
-                try:
-                    parsed = json.loads(paper_file.getvalue().decode("utf-8"))
-                    if isinstance(parsed, dict) and isinstance(parsed.get("questions"), list) and parsed["questions"]:
-                        st.session_state["custom_paper_questions"] = parsed["questions"]
-                        if parsed.get("paper_title"):
-                            save_schedule({**schedule, "exam_title": parsed["paper_title"]})
-                        st.session_state.current_idx = 0
-                        st.session_state.answers = {}
-                        st.session_state.desc_uploads = {}
-                        st.session_state.review = set()
-                        st.session_state.visited = {parsed["questions"][0]["id"]}
-                        st.session_state.submitted = False
-                        st.session_state.auto_submitted = False
-                        st.session_state.sheet_synced = False
-                        st.session_state.sheet_status = ""
-                        st.success(f"Loaded {len(parsed['questions'])} questions.")
-                        st.rerun()
-                    else:
-                        st.error("JSON mein 'questions' list honi chahiye.")
-                except Exception as e:
-                    st.error(f"Invalid JSON: {e}")
+                raw_json = paper_file.getvalue().decode("utf-8")
+                json_sig = f"json:{hashlib.md5(raw_json.encode()).hexdigest()}"
+                if st.session_state.applied_paper_sig != json_sig:
+                    try:
+                        parsed = json.loads(raw_json)
+                        qs = parsed.get("questions", []) if isinstance(parsed, dict) else []
+                        if apply_question_set(qs, new_title=parsed.get("paper_title"), sig=json_sig):
+                            st.success(f"Loaded {len(qs)} questions.")
+                            st.rerun()
+                        else:
+                            st.error("JSON mein 'questions' list honi chahiye.")
+                    except Exception as e:
+                        st.error(f"Invalid JSON: {e}")
 
             if "custom_paper_questions" in st.session_state:
                 if st.button("Reset to Default Paper", use_container_width=True):
                     st.session_state.pop("custom_paper_questions", None)
+                    st.session_state.pdf_draft_questions = None
+                    st.session_state.pdf_draft_sig = ""
+                    st.session_state.applied_paper_sig = ""
+                    st.session_state.paper_revision = st.session_state.get("paper_revision", 0) + 1
                     st.session_state.current_idx = 0
                     st.rerun()
 
@@ -384,6 +427,7 @@ elif stage == "SUBMITTED":
 col_q, col_p = st.columns([3, 1])
 q_obj = QUESTIONS[st.session_state.current_idx]
 qid = q_obj["id"]
+rev = st.session_state.paper_revision
 st.session_state.visited.add(qid)
 
 
@@ -415,12 +459,12 @@ with col_q:
             options,
             index=default_idx,
             disabled=locked,
-            key=f"radio_{qid}",
+            key=f"radio_{rev}_{qid}",
         )
     else:
         st.info("Stylus/finger se canvas par likhein ya photo/screenshot upload karein:")
-        pen_color = st.selectbox("Ink Color", ["#000080", "#000000", "#1b4332"], key=f"pen_{qid}")
-        stroke_w = st.slider("Pen Thickness", 1, 6, 2, key=f"width_{qid}")
+        pen_color = st.selectbox("Ink Color", ["#000080", "#000000", "#1b4332"], key=f"pen_{rev}_{qid}")
+        stroke_w = st.slider("Pen Thickness", 1, 6, 2, key=f"width_{rev}_{qid}")
 
         if not locked and HAS_CANVAS:
             try:
@@ -432,7 +476,7 @@ with col_q:
                     height=340,
                     width=760,
                     drawing_mode="freedraw",
-                    key=f"canvas_{qid}",
+                    key=f"canvas_{rev}_{qid}",
                 )
             except Exception as e:
                 st.warning(f"Canvas fallback active: {e}")
@@ -443,7 +487,7 @@ with col_q:
             f"Optional: Q{qid} photo/screenshot (PNG/JPG)",
             type=["png", "jpg", "jpeg"],
             disabled=locked,
-            key=f"upload_{qid}",
+            key=f"upload_{rev}_{qid}",
         )
         if uploaded is not None:
             st.session_state.desc_uploads[qid] = uploaded.getvalue()
@@ -497,7 +541,7 @@ with col_p:
             badge = "⬜"
 
         with grid_cols[i % 2]:
-            if st.button(f"{badge} Q{item_id}", key=f"pal_{item_id}", use_container_width=True):
+            if st.button(f"{badge} Q{item_id}", key=f"pal_{rev}_{item_id}", use_container_width=True):
                 st.session_state.current_idx = i
                 st.rerun()
 
