@@ -2,8 +2,10 @@ from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
+import re
 import pandas as pd
 import pytz
+import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
@@ -27,12 +29,19 @@ try:
 except Exception:
     HAS_CANVAS = False
 
+try:
+    from pypdf import PdfReader
+    HAS_PYPDF = True
+except Exception:
+    HAS_PYPDF = False
+
 IST = pytz.timezone("Asia/Kolkata")
 now = datetime.now(IST)
 
 SCHEDULE_PATH = Path("data/exam_schedule.json")
 PAPER_PATH = Path("data/hindi_paper_sample.json")
 ADMIN_PIN = "1234"
+WEBHOOK_URL = st.secrets.get("SHEETS_WEBHOOK_URL", "")
 
 DEFAULT_SCHEDULE = {
     "exam_title": "PM SHRI JNV Chhotaudepur — Hindi Practice Paper",
@@ -104,6 +113,86 @@ def load_questions() -> list:
     return DEFAULT_QUESTIONS
 
 
+def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
+    if not HAS_PYPDF:
+        return [], "requirements.txt mein 'pypdf' add karke app reboot karein."
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages_text = []
+        for p in reader.pages:
+            txt = p.extract_text() or ""
+            if txt.strip():
+                pages_text.append(txt)
+        full_text = "\n".join(pages_text).strip()
+        if not full_text:
+            return [], "PDF scanned/image lagti hai — ismein selectable text nahi mila."
+
+        lines = [ln.strip() for ln in full_text.splitlines() if ln.strip()]
+        q_pattern = re.compile(r"^(?:Q\.?\s*|प्रश्न\s*)?(\d+)[\).\:\-]\s*(.+)$", re.IGNORECASE)
+        opt_pattern = re.compile(r"^[\(\[]?([A-Da-dक-घ])[\)\]\.\:\-]\s*(.+)$")
+
+        questions = []
+        current_q = None
+        qid_counter = 1
+
+        for ln in lines:
+            qm = q_pattern.match(ln)
+            om = opt_pattern.match(ln)
+            if qm and not om:
+                if current_q:
+                    current_q["type"] = "MCQ" if len(current_q["options"]) >= 2 else "DESC"
+                    questions.append(current_q)
+                current_q = {
+                    "id": qid_counter,
+                    "type": "DESC",
+                    "q": qm.group(2).strip(),
+                    "options": [],
+                }
+                qid_counter += 1
+            elif om and current_q is not None:
+                current_q["options"].append(om.group(2).strip())
+            else:
+                if current_q is None:
+                    current_q = {
+                        "id": qid_counter,
+                        "type": "DESC",
+                        "q": ln,
+                        "options": [],
+                    }
+                    qid_counter += 1
+                elif not current_q["options"]:
+                    current_q["q"] += " " + ln
+
+        if current_q:
+            current_q["type"] = "MCQ" if len(current_q["options"]) >= 2 else "DESC"
+            questions.append(current_q)
+
+        cleaned = []
+        for q in questions:
+            item = {"id": q["id"], "type": q["type"], "q": q["q"]}
+            if q["type"] == "MCQ":
+                item["options"] = q["options"]
+            cleaned.append(item)
+
+        if not cleaned:
+            return [], "Text mila, lekin questions parse nahi ho paye."
+        return cleaned, f"{len(reader.pages)} pages se {len(cleaned)} questions extract hue."
+    except Exception as e:
+        return [], f"PDF read error: {e}"
+
+
+def sync_to_google_sheets(payload: dict) -> tuple[bool, str]:
+    if not WEBHOOK_URL:
+        return False, "SHEETS_WEBHOOK_URL secret set nahi hai."
+    try:
+        res = requests.post(WEBHOOK_URL, json=payload, timeout=15)
+        if res.status_code == 200:
+            return True, "Google Sheet mein save ho gaya."
+        return False, f"HTTP {res.status_code}: {res.text[:120]}"
+    except Exception as e:
+        return False, f"Sync error: {e}"
+
+
 schedule = load_schedule()
 
 # --- Session State ---
@@ -112,11 +201,15 @@ for key, val in {
     "student_roll": "",
     "submitted": False,
     "auto_submitted": False,
+    "sheet_synced": False,
+    "sheet_status": "",
     "current_idx": 0,
     "answers": {},
     "desc_uploads": {},
     "review": set(),
     "visited": set(),
+    "pdf_draft_questions": None,
+    "pdf_draft_note": "",
 }.items():
     if key not in st.session_state:
         st.session_state[key] = val
@@ -128,7 +221,7 @@ with st.sidebar:
     st.session_state.student_roll = st.text_input("Roll / Adm No.", value=st.session_state.student_roll)
 
     st.divider()
-    with st.expander("Teacher / Admin Schedule"):
+    with st.expander("Teacher / Admin Schedule & Paper"):
         pin = st.text_input("Admin PIN", type="password", key="admin_pin")
         if pin == ADMIN_PIN:
             title_in = st.text_input("Paper Title", value=schedule["exam_title"])
@@ -147,6 +240,8 @@ with st.sidebar:
                     }
                     st.session_state.submitted = False
                     st.session_state.auto_submitted = False
+                    st.session_state.sheet_synced = False
+                    st.session_state.sheet_status = ""
                     st.success(save_schedule(new_cfg))
                     st.rerun()
             with c_s2:
@@ -159,11 +254,52 @@ with st.sidebar:
                     }
                     st.session_state.submitted = False
                     st.session_state.auto_submitted = False
+                    st.session_state.sheet_synced = False
+                    st.session_state.sheet_status = ""
                     st.success(save_schedule(new_cfg))
                     st.rerun()
 
             st.divider()
-            paper_file = st.file_uploader("Load Hindi Paper JSON", type=["json"], key="paper_json_uploader")
+            pdf_file = st.file_uploader("Upload Question Paper PDF", type=["pdf"], key="paper_pdf_uploader")
+            if pdf_file is not None:
+                extracted, note = extract_questions_from_pdf(pdf_file.getvalue())
+                st.session_state.pdf_draft_note = note
+                if extracted:
+                    st.session_state.pdf_draft_questions = extracted
+                    st.info(note)
+                else:
+                    st.session_state.pdf_draft_questions = None
+                    st.warning(note)
+
+            if st.session_state.pdf_draft_questions:
+                draft_json = json.dumps(
+                    {"paper_title": title_in, "questions": st.session_state.pdf_draft_questions},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                st.text_area("Extracted Preview (Edit if needed)", value=draft_json, height=180, key="pdf_preview_area")
+                if st.button("Apply PDF Questions to Test", use_container_width=True):
+                    try:
+                        parsed_draft = json.loads(st.session_state["pdf_preview_area"])
+                        qs = parsed_draft.get("questions", [])
+                        if isinstance(qs, list) and qs:
+                            st.session_state["custom_paper_questions"] = qs
+                            st.session_state.current_idx = 0
+                            st.session_state.answers = {}
+                            st.session_state.desc_uploads = {}
+                            st.session_state.review = set()
+                            st.session_state.visited = {qs[0]["id"]}
+                            st.session_state.submitted = False
+                            st.session_state.auto_submitted = False
+                            st.session_state.sheet_synced = False
+                            st.session_state.sheet_status = ""
+                            st.success(f"{len(qs)} PDF questions test mein load ho gaye.")
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"Preview JSON error: {e}")
+
+            st.divider()
+            paper_file = st.file_uploader("Or Load Hindi Paper JSON", type=["json"], key="paper_json_uploader")
             if paper_file is not None:
                 try:
                     parsed = json.loads(paper_file.getvalue().decode("utf-8"))
@@ -178,6 +314,8 @@ with st.sidebar:
                         st.session_state.visited = {parsed["questions"][0]["id"]}
                         st.session_state.submitted = False
                         st.session_state.auto_submitted = False
+                        st.session_state.sheet_synced = False
+                        st.session_state.sheet_status = ""
                         st.success(f"Loaded {len(parsed['questions'])} questions.")
                         st.rerun()
                     else:
@@ -371,6 +509,25 @@ with col_p:
         st.rerun()
 
     if st.session_state.submitted:
+        payload = {
+            "exam_title": schedule["exam_title"],
+            "student_name": st.session_state.student_name,
+            "roll_no": st.session_state.student_roll,
+            "auto_submitted": st.session_state.auto_submitted,
+            "submitted_at_ist": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "answers": st.session_state.answers,
+        }
+
+        if not st.session_state.sheet_synced:
+            ok, msg = sync_to_google_sheets(payload)
+            st.session_state.sheet_synced = ok
+            st.session_state.sheet_status = msg
+
+        if st.session_state.sheet_synced:
+            st.success(st.session_state.sheet_status)
+        elif st.session_state.sheet_status:
+            st.caption(st.session_state.sheet_status)
+
         rows = [
             {
                 "Question_ID": q["id"],
@@ -384,14 +541,6 @@ with col_p:
         df_summary = pd.DataFrame(rows)
         st.dataframe(df_summary, use_container_width=True, hide_index=True)
 
-        payload = {
-            "exam_title": schedule["exam_title"],
-            "student_name": st.session_state.student_name,
-            "roll_no": st.session_state.student_roll,
-            "auto_submitted": st.session_state.auto_submitted,
-            "submitted_at_ist": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "answers": st.session_state.answers,
-        }
         roll_tag = st.session_state.student_roll or "student"
         st.download_button(
             label="Download Response JSON",
