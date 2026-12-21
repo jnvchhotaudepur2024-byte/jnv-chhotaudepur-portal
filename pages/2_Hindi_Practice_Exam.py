@@ -122,64 +122,115 @@ def extract_questions_from_pdf(pdf_bytes: bytes) -> tuple[list, str]:
         reader = PdfReader(io.BytesIO(pdf_bytes))
         pages_text = []
         for p in reader.pages[:25]:
-            txt = p.extract_text() or ""
+            txt = p.extract_text(extraction_mode="layout") or p.extract_text() or ""
             if txt.strip():
                 pages_text.append(txt)
         full_text = "\n".join(pages_text).strip()
         if not full_text:
             return [], "PDF scanned/image lagti hai — ismein selectable text nahi mila."
 
-        lines = [ln.strip() for ln in full_text.splitlines() if ln.strip()]
-        q_pattern = re.compile(r"^(?:Q\.?\s*|प्रश्न\s*)?(\d+)[\).\:\-]\s*(.+)$", re.IGNORECASE)
-        opt_pattern = re.compile(r"^[\(\[]?([A-Da-dक-घ])[\)\]\.\:\-]\s*(.+)$")
+        skip_phrases = (
+            "प्रतिदर्श प्रश्नपत्र",
+            "सामान्य निर्देश",
+            "शैक्षणिक सत्र",
+            "निर्धारित समय",
+            "अधिकतम अंक",
+            "खंड -",
+            "खंड '",
+            "खंड घ",
+        )
+
+        lines = []
+        for raw in full_text.splitlines():
+            ln = re.sub(r"\s+", " ", raw.replace("|", " ")).strip()
+            if not ln or ln in {".", "।"}:
+                continue
+            if any(sp in ln for sp in skip_phrases) and len(ln) < 120:
+                continue
+            lines.append(ln)
+
+        # Match main questions (1, 2, 16) or Roman sub-questions (I, II, III, IV, V)
+        q_start = re.compile(r"^(?:प्रश्न\s*)?(?:(\d{1,2})|(I|II|III|IV|V|VI))[\).\:\-\s]+(.+)$", re.IGNORECASE)
+        opt_inline = re.findall(r"\(([A-Da-dक-घ])\)\s*([^\(]+)", " ".join(lines[:5]))
+        opt_line = re.compile(r"^[\(\[]?([A-Da-dक-घ])[\)\]\.\:\-]\s*(.+)$")
 
         questions = []
-        current_q = None
+        current = None
+        current_label = ""
         qid_counter = 1
 
-        for ln in lines[:600]:
-            qm = q_pattern.match(ln)
-            om = opt_pattern.match(ln)
-            if qm and not om:
-                if current_q:
-                    current_q["type"] = "MCQ" if len(current_q["options"]) >= 2 else "DESC"
-                    questions.append(current_q)
-                current_q = {
-                    "id": qid_counter,
-                    "type": "DESC",
-                    "q": qm.group(2).strip()[:500],
-                    "options": [],
-                }
-                qid_counter += 1
-            elif om and current_q is not None:
-                if len(current_q["options"]) < 6:
-                    current_q["options"].append(om.group(2).strip()[:200])
+        def flush_current():
+            nonlocal qid_counter
+            if not current:
+                return
+            q_text = re.sub(r"\s+", " ", current["q"]).strip()
+            if len(q_text) < 8:
+                return
+            opts = [re.sub(r"\s+", " ", o).strip() for o in current["options"] if o.strip()]
+            qtype = "MCQ" if len(opts) >= 2 else "DESC"
+            item = {"id": qid_counter, "type": qtype, "q": q_text[:600]}
+            if qtype == "MCQ":
+                item["options"] = opts[:6]
+            questions.append(item)
+            qid_counter += 1
+
+        for ln in lines[:1200]:
+            # Standalone numeric mark lines like "7", "1", "2"
+            if re.fullmatch(r"\d{1,2}", ln):
+                continue
+
+            m_q = q_start.match(ln)
+            m_opt = opt_line.match(ln)
+            inline_opts = re.findall(r"\(([A-Da-d])\)\s*([^\(]+)", ln)
+
+            if m_q and not m_opt and len(ln) > 12:
+                num_part = m_q.group(1)
+                rom_part = (m_q.group(2) or "").upper()
+                body = m_q.group(3).strip()
+
+                # Avoid treating pure marks/section headers as questions
+                if body.startswith("निर्देशानुसार") or body.startswith("निम्नलिखित"):
+                    flush_current()
+                    current = {"q": body, "options": []}
+                    current_label = num_part or rom_part
+                    continue
+
+                if num_part:
+                    flush_current()
+                    current = {"q": body, "options": []}
+                    current_label = num_part
+                elif rom_part and current is not None:
+                    flush_current()
+                    prefix = f"({current_label}.{rom_part}) " if current_label else f"({rom_part}) "
+                    current = {"q": prefix + body, "options": []}
+                else:
+                    if current is None:
+                        current = {"q": ln, "options": []}
+                    else:
+                        current["q"] += " " + ln
+            elif len(inline_opts) >= 2 and current is not None:
+                before_opts = ln.split("(")[0].strip()
+                if before_opts:
+                    current["q"] += " " + before_opts
+                for _, opt_txt in inline_opts:
+                    current["options"].append(opt_txt.strip())
+            elif m_opt and current is not None:
+                current["options"].append(m_opt.group(2).strip())
             else:
-                if current_q is None:
-                    current_q = {
-                        "id": qid_counter,
-                        "type": "DESC",
-                        "q": ln[:500],
-                        "options": [],
-                    }
-                    qid_counter += 1
-                elif not current_q["options"] and len(current_q["q"]) < 500:
-                    current_q["q"] += " " + ln
+                if current is None:
+                    current = {"q": ln, "options": []}
+                elif current["options"]:
+                    # Continue last option if short, else append to question
+                    if len(current["options"][-1]) < 45 and not ln.startswith("विकल्प"):
+                        current["options"][-1] += " " + ln
+                else:
+                    current["q"] += " " + ln
 
-        if current_q:
-            current_q["type"] = "MCQ" if len(current_q["options"]) >= 2 else "DESC"
-            questions.append(current_q)
+        flush_current()
 
-        cleaned = []
-        for q in questions[:120]:
-            item = {"id": q["id"], "type": q["type"], "q": q["q"]}
-            if q["type"] == "MCQ":
-                item["options"] = q["options"]
-            cleaned.append(item)
-
-        if not cleaned:
+        if not questions:
             return [], "Text mila, lekin questions parse nahi ho paye."
-        return cleaned, f"{len(reader.pages)} pages se {len(cleaned)} questions extract hue."
+        return questions[:120], f"{len(reader.pages)} pages se {len(questions[:120])} questions extract hue."
     except Exception as e:
         return [], f"PDF read error: {e}"
 
@@ -235,7 +286,6 @@ def sync_to_google_sheets(payload: dict) -> tuple[bool, str]:
 
 schedule = load_schedule()
 
-# --- Session State ---
 for key, val in {
     "student_name": "",
     "student_roll": "",
@@ -257,7 +307,6 @@ for key, val in {
     if key not in st.session_state:
         st.session_state[key] = val
 
-# --- Sidebar ---
 with st.sidebar:
     st.markdown("### Student Details")
     st.session_state.student_name = st.text_input("Name", value=st.session_state.student_name)
@@ -325,23 +374,27 @@ with st.sidebar:
                     if apply_question_set(draft_qs, new_title=title_in, sig=f"pdf:{st.session_state.pdf_draft_sig}"):
                         st.success(f"{len(draft_qs)} PDF questions load ho gaye.")
                         st.rerun()
-                    else:
-                        st.error("Questions apply nahi ho sake.")
+
+                draft_payload = json.dumps({"paper_title": title_in, "questions": draft_qs}, ensure_ascii=False, indent=2)
+                st.download_button(
+                    "Download Extracted JSON",
+                    data=draft_payload.encode("utf-8"),
+                    file_name="extracted_hindi_paper.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
 
                 edit_json = st.checkbox("Edit Extracted JSON (optional)", key="edit_pdf_json_chk")
                 if edit_json:
-                    draft_json = json.dumps({"questions": draft_qs}, ensure_ascii=False, indent=2)
-                    edited_text = st.text_area("JSON", value=draft_json, height=180, key="pdf_preview_area")
+                    edited_text = st.text_area("JSON", value=draft_payload, height=180, key="pdf_preview_area")
                     if st.button("Apply Edited JSON", key="apply_edited_pdf_btn", use_container_width=True):
                         try:
                             parsed_draft = json.loads(edited_text)
                             qs = parsed_draft.get("questions", []) if isinstance(parsed_draft, dict) else []
-                            if apply_question_set(qs, new_title=title_in, sig=f"pdf_edit:{hashlib.md5(edited_text.encode()).hexdigest()}"):
+                            if apply_question_set(qs, new_title=parsed_draft.get("paper_title") or title_in, sig=f"pdf_edit:{hashlib.md5(edited_text.encode()).hexdigest()}"):
                                 st.session_state.pdf_draft_questions = qs
                                 st.success("Edited questions load ho gaye.")
                                 st.rerun()
-                            else:
-                                st.error("Valid questions list nahi mili.")
                         except Exception as e:
                             st.error(f"JSON error: {e}")
 
@@ -357,8 +410,6 @@ with st.sidebar:
                         if apply_question_set(qs, new_title=parsed.get("paper_title"), sig=json_sig):
                             st.success(f"Loaded {len(qs)} questions.")
                             st.rerun()
-                        else:
-                            st.error("JSON mein 'questions' list honi chahiye.")
                     except Exception as e:
                         st.error(f"Invalid JSON: {e}")
 
@@ -378,7 +429,6 @@ if st.session_state.current_idx >= len(QUESTIONS):
 if not st.session_state.visited and QUESTIONS:
     st.session_state.visited.add(QUESTIONS[0]["id"])
 
-# --- Server Timer Calculation ---
 try:
     naive_start = datetime.strptime(schedule["start_iso"], "%Y-%m-%d %H:%M:%S")
     start_dt = IST.localize(naive_start)
@@ -423,7 +473,6 @@ elif stage == "SUBMITTED":
     else:
         st.success("Aapka paper final submit ho chuka hai.")
 
-# --- Question + Palette ---
 col_q, col_p = st.columns([3, 1])
 q_obj = QUESTIONS[st.session_state.current_idx]
 qid = q_obj["id"]
