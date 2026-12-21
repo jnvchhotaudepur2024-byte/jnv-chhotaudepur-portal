@@ -9,3 +9,4 @@ streamlit-autorefresh
 pytz
 streamlit-drawable-canvas
 pillow
+pypdf
